@@ -1,0 +1,9 @@
+{
+  "name": "Agora",
+  "image": "mcr.microsoft.com/devcontainers/javascript-node:1-24-bookworm",
+  "postCreateCommand": "npm ci",
+  "forwardPorts": [3000],
+  "portsAttributes": {
+    "3000": { "label": "Agora", "onAutoForward": "notify", "visibility": "private" }
+  }
+}
