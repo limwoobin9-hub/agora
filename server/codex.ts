@@ -172,7 +172,7 @@ export function codexAdapter(binary = process.env.AGORA_CODEX_BIN || 'codex'): A
             const configured = settings.models.find(item => item.id === model.model);
             const reasoning = (model.supportedReasoningEfforts ?? [])
               .map((entry: RpcValue) => entry.reasoningEffort).filter((value: unknown) => typeof value === 'string');
-            catalog.push({ id: model.model, tier: configured?.tier ?? 'standard', reasoning });
+            catalog.push({ id: model.model, tier: configured?.tier ?? 'standard', ...(configured?.contextTokens ? { contextTokens: configured.contextTokens } : {}), reasoning });
           }
           if (!response?.nextCursor) break;
           cursor = response.nextCursor;

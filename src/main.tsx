@@ -9,9 +9,11 @@ import {
 import type { CSSProperties, ReactNode } from 'react';
 import { Composer } from './composer.tsx';
 import { DEFAULT_PREFS, MODE_HELP, MODES } from './domain.ts';
-import type { Message, Mode, Participant, Preferences, ProviderId, ProviderInfo, ProviderSettings, Room, SendInput } from './domain.ts';
+import type { Message, Mode, Participant, Preferences, ProviderId, ProviderInfo, ProviderSettings, Room, SendRequest } from './domain.ts';
 import { EditParticipant, LimitsEditor, ProviderPanel, RoomEditor, SettingsPanel, UsagePanel } from './panels.tsx';
 import { AgoraMark, api, Avatar, download, IconButton, Markdown, messageTime, Modal, ParticipantAvatar } from './ui.tsx';
+import { MAX_INLINE_IMAGE_BYTES } from './attachments.ts';
+import { attachmentRoute } from './uploads.ts';
 import './style.css';
 
 type Active = { roomId: string; calls: number };
@@ -59,11 +61,19 @@ function MessageRow({ message, previous, target, jump, onReply, onEdit, onDelete
           <Reply size={13}/><b>{target.name}</b><span>{target.text.replace(/[*_`#]/g, '') || target.attachments.map(file => file.name).join(', ')}</span>
         </button>}
         {message.text && <Markdown text={message.text}/>}
-        {message.attachments.length > 0 && <div className="message-files">{message.attachments.map(file => <div key={file.name}>
-          {file.image ? <img src={file.image} alt={file.name} loading="lazy"/> : <button className="button" onClick={() => download(file.name + (file.partial && file.mime === 'application/pdf' ? '.txt' : ''), file.text ?? '', 'text/plain')}>
-            <ArrowDownToLine size={13}/> {file.name}{file.partial && ' · extract'}
-          </button>}
-        </div>)}</div>}
+        {message.attachments.length > 0 && <div className="message-files">{message.attachments.map((file, index) => {
+          const path = file.id ? '/api' + attachmentRoute(message.roomId, file.id) : undefined;
+          const image = file.image ?? (path && file.mime.startsWith('image/') && file.size <= MAX_INLINE_IMAGE_BYTES ? path + '?inline=true' : undefined);
+          return <div key={file.id ?? index}>
+            {image ? (path ? <a href={path} download={file.name} aria-label={'Download ' + file.name}><img src={image} alt={file.name} loading="lazy"/></a>
+              : <img src={image} alt={file.name} loading="lazy"/>)
+              : path ? <a className="button attachment-download" href={path} download={file.name}>
+                <ArrowDownToLine size={13} aria-hidden="true"/> <span>{file.name}{file.partial && ' · partial text'}</span>
+              </a> : <button className="button" onClick={() => download(file.name + (file.partial && file.mime === 'application/pdf' ? '.txt' : ''), file.text ?? '', 'text/plain')}>
+                <ArrowDownToLine size={13} aria-hidden="true"/> {file.name}{file.partial && ' · extract'}
+              </button>}
+          </div>;
+        })}</div>}
         {message.status === 'streaming' && <span className="typing" role="status"><i/><i/><i/><span>{message.text ? 'Streaming' : 'Thinking'}</span></span>}
         {message.error && <div className={'message-error ' + (message.status === 'failed' ? 'danger-text' : '')}><CircleAlert size={14}/> {message.error}</div>}
       </div>
@@ -380,6 +390,10 @@ function App() {
             <button onClick={() => perform(() => clone())}><Copy/> Duplicate room</button>
             <button onClick={() => perform(() => exportRoom('md'))}><ArrowDownToLine/> Export Markdown</button>
             <button onClick={() => perform(() => exportRoom('json'))}><ArrowDownToLine/> Export JSON</button>
+            {current.some(message => message.attachments.some(file => file.id)) && <button onClick={() => {
+              const link = document.createElement('a');
+              link.href = '/api/rooms/' + room.id + '/export?format=tar'; link.click();
+            }}><ArrowDownToLine/> Export with attachments</button>}
             <button onClick={() => perform(() => saveRoom({ ...room, paused: !room.paused }))}>{room.paused ? <Play/> : <Pause/>}{room.paused ? 'Resume replies' : 'Pause replies'}</button>
             <button className="danger-text" onClick={() => setScreen('delete-room')}><Trash2/> Delete room</button>
           </Options>}
@@ -411,7 +425,7 @@ function App() {
           <ArrowDown size={15}/> Latest messages</button>}
         <Composer key={room.id} room={room} reply={reply} clearReply={() => setReply(undefined)} inputRef={inputRef} active={!!running}
           onError={report} onAdd={() => addParticipant()} onStop={() => perform(() => api('/rooms/' + room.id + '/stop', 'POST'))}
-          onSend={async (input: SendInput) => {
+          onSend={async (input: SendRequest) => {
             const message = await api<Message>('/rooms/' + room.id + '/messages', 'POST', input);
             scrollLock.current = false; setAway(false); upsert(message);
             setRooms(previous => previous.map(item => item.id === room.id ? { ...item, updatedAt: message.createdAt } : item).sort(byUpdated));
@@ -500,11 +514,17 @@ function App() {
       const next = await api<ProviderInfo>('/providers/' + id + '/check', 'POST');
       setProviders(previous => previous.map(item => item.id === id ? next : item)); inform(next.message);
     }}/>}
-    {screen === 'settings' && <SettingsPanel prefs={prefs} providers={providers} onClose={dismiss} onSave={savePrefs} report={report}
+    {screen === 'settings' && <SettingsPanel prefs={prefs} providers={providers} onClose={dismiss} onSave={savePrefs}
       stopAll={() => perform(async () => { await api('/stop', 'POST'); inform('Generation stopped in every room.'); })}
       onImport={async (file, replace) => {
-        if (file.size > 24 * 1024 * 1024) throw new Error('Agora imports files up to 24 MB.');
-        await api('/import?replace=' + String(replace), 'POST', JSON.parse(await file.text()));
+        const path = '/import?replace=' + String(replace);
+        if (file.name.toLowerCase().endsWith('.tar')) {
+          const response = await fetch('/api' + path, { method: 'POST', headers: { 'Content-Type': 'application/x-tar' }, body: file });
+          if (!response.ok) throw new Error((await response.json().catch(() => ({}))).error ?? 'Could not import the archive.');
+        } else {
+          if (file.size > 24 * 1024 * 1024) throw new Error('Agora imports JSON metadata up to 24 MiB.');
+          await api(path, 'POST', JSON.parse(await file.text()));
+        }
         if (replace) {
           const oldRoom = roomRef.current;
           roomRef.current = '';

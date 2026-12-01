@@ -204,31 +204,3 @@ test('restarts cleanly after an interrupted streaming message', async t => {
   try { assert.equal(reopened.messages(room.id)[0].status, 'stopped'); }
   finally { reopened.close(); }
 });
-
-test('extracts selectable PDF text through the local helper when installed', async t => {
-  const x = await setup(t);
-  const stream = 'BT /F1 12 Tf 50 100 Td (Agora PDF extract) Tj ET';
-  const objects = [
-    '<< /Type /Catalog /Pages 2 0 R >>',
-    '<< /Type /Pages /Count 1 /Kids [3 0 R] >>',
-    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>',
-    '<< /Length ' + stream.length + ' >>\nstream\n' + stream + '\nendstream',
-    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
-  ];
-  let pdf = '%PDF-1.4\n';
-  const offsets = objects.map((object, index) => {
-    const start = pdf.length;
-    pdf += (index + 1) + ' 0 obj\n' + object + '\nendobj\n';
-    return start;
-  });
-  const xref = pdf.length;
-  pdf += 'xref\n0 6\n0000000000 65535 f \n' + offsets.map(offset => String(offset).padStart(10, '0') + ' 00000 n \n').join('')
-    + 'trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n' + xref + '\n%%EOF\n';
-  const response = await fetch(x.base + '/attachments/pdf', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name: 'notes.pdf', base64: Buffer.from(pdf).toString('base64') }) });
-  const result = await response.json();
-  if (response.status === 422 && /Install Poppler/.test(result.error)) { t.skip('pdftotext is not installed'); return; }
-  assert.equal(response.status, 200, JSON.stringify(result));
-  assert.equal(result.text, 'Agora PDF extract');
-  assert.equal(result.mime, 'application/pdf');
-});

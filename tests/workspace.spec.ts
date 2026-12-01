@@ -107,7 +107,7 @@ test('creates an empty room, configures and reuses a participant, sends a file a
   await expect(page.getByRole('button', { name: 'Edit Mira' })).toBeVisible();
   await page.locator('input[aria-label="Upload attachments"]').setInputFiles({ name: 'study.txt', mimeType: 'text/plain', buffer: Buffer.from('A short note.') });
   await write(page, '@Mira Read the uploaded note');
-  await expect(page.getByRole('button', { name: 'study.txt' })).toBeVisible();
+  await expect(page.getByRole('link', { name: 'study.txt' })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Stop generation' })).toHaveCount(0);
   const last = page.getByRole('article', { name: 'Mira message' }).last();
   await last.hover();
@@ -147,4 +147,44 @@ test('edits mock settings, shows provider errors, and can stop a slow request', 
   await write(page, '@Atlas Stop this response');
   await page.getByRole('button', { name: 'Stop generation' }).click();
   await expect(page.getByText('Generation stopped.')).toBeVisible();
+});
+
+test('reports upload bytes, cancels a transfer, and streams a ten-file draft from the composer', async ({ page, request }) => {
+  await openRoom(page);
+  const input = page.getByLabel('Upload attachments');
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send('Network.enable');
+  await cdp.send('Network.emulateNetworkConditions', {
+    offline: false, latency: 30, downloadThroughput: -1, uploadThroughput: 350_000,
+  });
+  await input.setInputFiles({ name: 'field-notes.txt', mimeType: 'text/plain', buffer: Buffer.alloc(3_000_000, 65) });
+  const progress = page.getByRole('progressbar', { name: 'Upload field-notes.txt' });
+  await expect(progress).toBeVisible();
+  await expect.poll(async () => Number(await progress.getAttribute('value'))).toBeGreaterThan(0);
+  await expect(page.getByRole('button', { name: 'Send message' })).toBeDisabled();
+  expect((await new AxeBuilder({ page }).include('.composer').withTags(['wcag2a', 'wcag2aa', 'wcag21aa']).analyze()).violations).toEqual([]);
+  await shot(page, '13-attachment-upload');
+  await page.getByRole('button', { name: 'Cancel upload of field-notes.txt' }).click();
+  await expect(progress).toHaveCount(0);
+  await cdp.send('Network.emulateNetworkConditions', {
+    offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1,
+  });
+  await cdp.detach();
+
+  await page.setViewportSize({ width: 390, height: 700 });
+  const files = Array.from({ length: 10 }, (_, i) => ({
+    name: i === 9 ? 'long-field-notes-' + 'a'.repeat(70) + '.txt' : 'attachment-' + i + '.txt',
+    mimeType: 'text/plain', buffer: Buffer.from('Test text ' + i),
+  }));
+  await input.setInputFiles([...files, { name: 'overflow.txt', mimeType: 'text/plain', buffer: Buffer.from('Extra') }]);
+  await expect(page.getByRole('alert')).toContainText('10 files');
+  await page.getByRole('button', { name: 'Dismiss notification' }).click();
+  await input.setInputFiles(files);
+  await expect(page.getByRole('button', { name: 'Remove ' + files[9].name })).toHaveCount(1);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+  await expect(page.getByRole('button', { name: 'Attach files' })).toBeDisabled();
+  await shot(page, '14-attachment-draft-narrow');
+  await write(page, '@Atlas Review these notes');
+  await expect(page.getByRole('link', { name: 'attachment-0.txt' })).toBeVisible();
+  expect((await roomState(request)).messages.findLast(message => message.authorId === 'you')?.attachments).toHaveLength(10);
 });

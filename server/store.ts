@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { dirname } from 'node:path';
 import { mkdirSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
-import type { Message, Participant, Preferences, ProviderId, ProviderSettings, Room, Usage } from '../src/domain.ts';
+import type { Message, Participant, Preferences, ProviderId, ProviderSettings, Room, StoredAttachment, Usage } from '../src/domain.ts';
 import { DEFAULT_LIMITS, DEFAULT_PREFS, makeParticipant, MOCK_MODELS, PROVIDERS } from '../src/domain.ts';
 import { migrations } from './migrations.ts';
 
@@ -19,6 +19,8 @@ type RoomBundle = { room: Room; messages: Message[]; usage: Usage[] };
 export type Backup = {
   version: 1; rooms: RoomBundle[]; activeRoom?: string; preferences?: Preferences; presets?: Participant[]; providers?: Partial<Record<ProviderId, ProviderSettings>>;
 };
+
+export interface AttachmentChunk { ordinal: number; page: number | null; text: string }
 
 export class Store {
   private db: DatabaseSync;
@@ -77,7 +79,65 @@ export class Store {
   saveMessage(message: Message) {
     this.db.prepare('INSERT INTO messages VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET payload = excluded.payload')
       .run(message.id, message.roomId, JSON.stringify(message));
+    for (const file of message.attachments) {
+      if (file.id) this.db.prepare('INSERT OR IGNORE INTO message_files VALUES (?, ?)').run(message.id, file.id);
+    }
     return message;
+  }
+  attachment(id: string, pendingRoom?: string) {
+    return pendingRoom === undefined
+      ? this.all<StoredAttachment>('SELECT payload FROM attachments WHERE id = ? AND pending_room IS NULL', id)[0]
+      : this.all<StoredAttachment>('SELECT payload FROM attachments WHERE id = ? AND pending_room = ?', id, pendingRoom)[0];
+  }
+  hasAttachment(id: string) {
+    return !!this.db.prepare('SELECT 1 FROM attachments WHERE id = ?').get(id);
+  }
+  addAttachment(file: StoredAttachment, pendingRoom: string | null) {
+    this.db.prepare('INSERT INTO attachments VALUES (?, ?, ?, ?)').run(file.id, pendingRoom, Date.now(), JSON.stringify(file));
+  }
+  pendingCount(roomId: string) {
+    return Number(this.db.prepare('SELECT count(*) AS n FROM attachments WHERE pending_room = ?').get(roomId)?.n);
+  }
+  claimAttachment(id: string, roomId: string) {
+    return this.db.prepare('UPDATE attachments SET pending_room = NULL WHERE id = ? AND pending_room = ?').run(id, roomId).changes === 1;
+  }
+  attachedFile(roomId: string, id: string) {
+    return this.all<StoredAttachment>(`
+      SELECT a.payload FROM attachments a WHERE a.id = ? AND EXISTS (
+        SELECT 1 FROM message_files f JOIN messages m ON m.id = f.message_id WHERE f.file_id = a.id AND m.room_id = ?
+      )
+    `, id, roomId)[0];
+  }
+  collectableAttachments(before: number) {
+    return this.db.prepare(`
+      SELECT a.id FROM attachments a WHERE NOT EXISTS (SELECT 1 FROM message_files f WHERE f.file_id = a.id)
+        AND (a.pending_room IS NULL OR a.created_at < ? OR NOT EXISTS (SELECT 1 FROM rooms r WHERE r.id = a.pending_room))
+    `).all(before).map(row => String(row.id));
+  }
+  dropAttachment(id: string) {
+    this.transaction(() => {
+      this.db.prepare('DELETE FROM attachments WHERE id = ?').run(id);
+      this.db.prepare('DELETE FROM attachment_chunks WHERE attachment_chunks MATCH ?').run('file_id:"' + id + '"');
+    });
+  }
+  indexAttachment(id: string, chunks: AttachmentChunk[]) {
+    const insert = this.db.prepare('INSERT INTO attachment_chunks VALUES (?, ?, ?, ?)');
+    this.transaction(() => {
+      for (const chunk of chunks) insert.run(id, chunk.ordinal, chunk.page, chunk.text);
+    });
+  }
+  findAttachmentChunks(id: string, terms: string[], limit: number) {
+    const file = 'file_id:"' + id + '"';
+    if (terms.length) {
+      const query = file + ' AND text:(' + terms.map(term => '"' + term + '"').join(' OR ') + ')';
+      const rows = this.db.prepare(`
+        SELECT ordinal, page, text FROM attachment_chunks WHERE attachment_chunks MATCH ?
+        ORDER BY bm25(attachment_chunks, 0, 0, 0, 1), rowid LIMIT ?
+      `).all(query, limit) as unknown as AttachmentChunk[];
+      if (rows.length) return rows;
+    }
+    return this.db.prepare('SELECT ordinal, page, text FROM attachment_chunks WHERE attachment_chunks MATCH ? ORDER BY rowid LIMIT ?')
+      .all(file, limit) as unknown as AttachmentChunk[];
   }
   deleteMessage(roomId: string, id: string) {
     this.db.prepare('DELETE FROM messages WHERE room_id = ? AND id = ?').run(roomId, id);
@@ -148,6 +208,12 @@ export class Store {
     for (const item of bundle.messages) {
       if (this.db.prepare('SELECT 1 FROM messages WHERE id = ?').get(messages.get(item.id)!)) throw new Error('Backup contains duplicate message IDs.');
       this.saveMessage({ ...item, id: messages.get(item.id)!, roomId: id, replyTo: item.replyTo ? messages.get(item.replyTo) : undefined,
+        attachments: item.attachments.map(file => {
+          if (!file.id) return file;
+          const stored = this.attachment(file.id);
+          if (!stored) throw new Error('An attachment is unavailable. Import a full Agora archive to restore its files.');
+          return stored;
+        }),
         sourceId: item.sourceId ? messages.get(item.sourceId) : undefined, status: item.status === 'streaming' ? 'stopped' : item.status, runId: undefined });
     }
     for (const item of bundle.usage) {

@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { Activity, ArrowDownToLine, Check, ChevronRight, CircleAlert, FileUp, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import { FAILURES, MODE_HELP, MODES, PROVIDER_NAMES, PROVIDERS, TONES, makeParticipant } from './domain.ts';
 import type { Limits, Model, Participant, Preferences, ProviderId, ProviderInfo, ProviderSettings, Room, Usage } from './domain.ts';
-import { api, download, IconButton, Modal, ParticipantAvatar } from './ui.tsx';
+import { api, IconButton, Modal, ParticipantAvatar } from './ui.tsx';
 
 type Report = (error: unknown) => void;
 const numberValue = (value: string, fallback: number) => value === '' ? fallback : Number(value);
@@ -149,7 +149,7 @@ export function LimitsEditor({ room, onClose, onSave }: { room: Room; onClose: (
 
 function ProviderEditor({ provider, update, onCheck }: { provider: ProviderInfo; update: (settings: ProviderSettings) => Promise<void>; onCheck: () => Promise<void> }) {
   const [values, setValues] = useState(provider.settings);
-  const [models, setModels] = useState(provider.settings.models.map(item => item.id + ' ' + item.tier).join('\n'));
+  const [models, setModels] = useState(provider.settings.models.map(item => item.id + ' ' + item.tier + (item.contextTokens ? ' ' + item.contextTokens : '')).join('\n'));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   async function run(task: () => Promise<void>) {
@@ -160,9 +160,13 @@ function ProviderEditor({ provider, update, onCheck }: { provider: ProviderInfo;
     e.preventDefault();
     void run(async () => {
       const catalog: Model[] = models.split('\n').map(line => line.trim()).filter(Boolean).map(line => {
-        const [id, tier = 'standard', extra] = line.split(/\s+/);
-        if (!['light', 'standard', 'advanced'].includes(tier) || extra) throw new Error('Enter a model ID and optional tier on each line.');
-        return { id, tier: tier as Model['tier'], reasoning: [] };
+        const [id, tier = 'standard', tokens, extra] = line.split(/\s+/);
+        const contextTokens = tokens ? Number(tokens) : undefined;
+        if (!['light', 'standard', 'advanced'].includes(tier) || extra || contextTokens !== undefined &&
+            (!Number.isSafeInteger(contextTokens) || contextTokens < 512 || contextTokens > 10_000_000)) {
+          throw new Error('Enter a model ID, optional tier, and optional context size in tokens on each line.');
+        }
+        return { id, tier: tier as Model['tier'], reasoning: [], contextTokens };
       });
       await update({ ...values, models: provider.id === 'mock' ? provider.settings.models : catalog });
     });
@@ -186,11 +190,11 @@ function ProviderEditor({ provider, update, onCheck }: { provider: ProviderInfo;
       </div>
       {provider.id !== 'codex' && <label>Base URL<input value={values.endpoint} maxLength={300} placeholder="Use the provider default" onChange={e => setValues({ ...values, endpoint: e.target.value })}/></label>}
       {provider.id === 'codex' && <p className="form-note">Sign in with the official CLI. To change the executable path, set <code>AGORA_CODEX_BIN</code> on your server.</p>}
-      <label>Model tiers<textarea rows={2} value={models} onChange={e => setModels(e.target.value)} placeholder="One model ID and tier per line"/></label>
-      <p className="form-note">Use a catalog model ID followed by light, standard or advanced. Set secrets in the server environment.</p>
+      <label>Model tiers<textarea rows={2} value={models} onChange={e => setModels(e.target.value)} placeholder="One model ID, tier and context size per line"/></label>
+      <p className="form-note">Use a catalog model ID followed by light, standard or advanced. Add its context size in tokens if known. Set secrets in the server environment.</p>
     </>}
     <details><summary>Model catalog ({provider.models.length})</summary>
-      <ul className="model-list">{provider.models.map(model => <li key={model.id}><code>{model.id}</code> · {model.tier}{model.reasoning.length ? ' · ' + model.reasoning.join(', ') : ''}</li>)}</ul>
+      <ul className="model-list">{provider.models.map(model => <li key={model.id}><code>{model.id}</code> · {model.tier}{model.reasoning.length ? ' · ' + model.reasoning.join(', ') : ''}{model.contextTokens ? ' · ' + model.contextTokens.toLocaleString() + ' context tokens' : ''}</li>)}</ul>
       {!provider.models.length && <p className="form-note">No models discovered.</p>}
     </details>
     <ErrorLine error={error}/>
@@ -249,9 +253,9 @@ export function UsagePanel({ room, onClose, report }: { room?: Room; onClose: ()
   </Modal>;
 }
 
-export function SettingsPanel({ prefs, providers, onClose, onSave, onImport, stopAll, report }: {
+export function SettingsPanel({ prefs, providers, onClose, onSave, onImport, stopAll }: {
   prefs: Preferences; providers: ProviderInfo[]; onClose: () => void; onSave: (prefs: Preferences) => Promise<void>;
-  onImport: (file: File, replace: boolean) => Promise<void>; stopAll: () => void; report: Report;
+  onImport: (file: File, replace: boolean) => Promise<void>; stopAll: () => void;
 }) {
   const [value, setValue] = useState(prefs);
   const [replace, setReplace] = useState(false);
@@ -277,9 +281,9 @@ export function SettingsPanel({ prefs, providers, onClose, onSave, onImport, sto
       <label className="check-label"><input type="checkbox" checked={value.promote} onChange={e => setValue({ ...value, promote: e.target.checked })}/> Allow AutoRouter to use higher model tiers</label>
       <hr/>
       <h3>Data & activity</h3>
-      <button className="button" onClick={() => void api('/backup').then(data => download('agora-backup.json', JSON.stringify(data, null, 2), 'application/json')).catch(report)}>
-        <ArrowDownToLine size={16}/> Download full backup</button>
-      <label className="file-input-label"><FileUp size={16}/> Import Agora JSON<input type="file" accept=".json,application/json" onChange={e => setFile(e.target.files?.[0])}/></label>
+      <a className="button attachment-download" href="/api/backup?format=tar" download="agora-backup.tar">
+        <ArrowDownToLine size={16} aria-hidden="true"/> Download full backup</a>
+      <label className="file-input-label"><FileUp size={16} aria-hidden="true"/> Import Agora backup<input type="file" accept=".json,.tar,application/json,application/x-tar" onChange={e => setFile(e.target.files?.[0])}/></label>
       {file && <>
         <label className="check-label"><input type="checkbox" checked={replace} onChange={e => setReplace(e.target.checked)}/> Replace all workspace data</label>
         <button className="button" disabled={busy} onClick={async () => {

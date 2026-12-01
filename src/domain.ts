@@ -24,7 +24,11 @@ export interface Room {
   paused: boolean; participants: Participant[]; limits: Limits; createdAt: string; updatedAt: string; branchedFrom?: string;
 }
 export interface Attachment {
+  id?: string; chunks?: number; pages?: number;
   name: string; mime: string; size: number; text?: string; image?: string; partial?: boolean;
+}
+export interface StoredAttachment extends Attachment {
+  id: string; chunks: number;
 }
 export interface Message {
   id: string; roomId: string; authorId: string; name: string; tone: Tone; avatar?: string; text: string; createdAt: string;
@@ -38,7 +42,7 @@ export interface Usage {
   inputTokens?: number; outputTokens?: number; error?: string; kind: 'answer' | 'router';
 }
 export interface Model {
-  id: string; tier: 'light' | 'standard' | 'advanced'; reasoning: string[];
+  id: string; tier: 'light' | 'standard' | 'advanced'; reasoning: string[]; contextTokens?: number;
 }
 export interface ProviderSettings {
   enabled: boolean; consent: boolean; endpoint: string; models: Model[]; scenario: Failure;
@@ -56,6 +60,8 @@ export interface Preferences {
 export interface SendInput {
   text: string; replyTo?: string; targets?: string[]; attachments: Attachment[];
 }
+
+export type SendRequest = Omit<SendInput, 'attachments'> & { attachments: ({ id: string } | Attachment)[] };
 
 export const DEFAULT_LIMITS: Limits = { calls: 4, rounds: 3, parallel: 2, timeout: 45, retries: 1, context: 16000, continuous: false };
 export const DEFAULT_PREFS: Preferences = { theme: 'light', router: 'rules', routerModel: '', routerProvider: 'mock', promote: true, left: 248, right: 296, hideLeft: false, hideRight: false };

@@ -108,7 +108,12 @@ function remoteAdapter(id: RemoteId): Adapter {
         : protocol === 'gemini' ? raw?.models?.filter((x: ProviderJSON) => x.supportedGenerationMethods?.includes('generateContent')).map((x: ProviderJSON) => x.name)
         : raw?.data?.map((x: ProviderJSON) => x.id);
       const catalog: Model[] = Array.from(new Set((items ?? []).filter((x): x is string => typeof x === 'string' && /^[\w./:+@-]{1,140}$/.test(x))))
-        .slice(0, 150).map(id => ({ id, tier: settings.models.find(item => item.id === id)?.tier ?? 'standard', reasoning: [] }));
+        .slice(0, 150).map(id => {
+          const model = settings.models.find(item => item.id === id);
+          const reported = protocol === 'gemini' ? raw?.models?.find((entry: ProviderJSON) => entry.name === id)?.inputTokenLimit : undefined;
+          const contextTokens = Number.isSafeInteger(reported) && reported >= 512 ? reported as number : undefined;
+          return { id, tier: model?.tier ?? 'standard', reasoning: [], contextTokens: model?.contextTokens ?? contextTokens };
+        });
       // An operator-selected model can be used with gateways whose discovery lists a subset of models.
       if (id === 'compatible' || id === 'custom') {
         for (const model of settings.models) if (!catalog.some(item => item.id === model.id)) catalog.push({ ...model, reasoning: [] });
