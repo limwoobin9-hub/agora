@@ -1,55 +1,40 @@
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
 import { timingSafeEqual } from 'node:crypto';
-import { spawn } from 'node:child_process';
 import { resolve } from 'node:path';
 import { z } from 'zod';
+import { MAX_INLINE_IMAGE_BYTES } from '../src/attachments.ts';
+import { Attachments } from './attachments.ts';
+import { MAX_BACKUP_JSON_BYTES, restoreArchive, writeArchive } from './attachment-archive.ts';
 import { Engine } from './engine.ts';
+import { HttpError } from './http-error.ts';
 import { Providers } from './providers.ts';
 import { Store, newRoom, now, uuid } from './store.ts';
-import { AttachmentSchema, BackupSchema, ParticipantSchema, PrefsSchema, ProviderSchema, RoomFields, SendSchema } from './schema.ts';
+import { AttachmentRefSchema, BackupSchema, ParticipantSchema, PrefsSchema, ProviderSchema, RoomFields, SendSchema } from './schema.ts';
 import { PROVIDERS } from '../src/domain.ts';
 import type { Message, Participant, Room, SendInput } from '../src/domain.ts';
 
-class HttpError extends Error {
-  readonly status: number;
-  constructor(status: number, message: string) { super(message); this.status = status; }
+function disconnectSignal(res: Response) {
+  const controller = new AbortController();
+  res.once('close', () => { if (!res.writableFinished) controller.abort(); });
+  return controller.signal;
 }
-const pdfSchema = z.object({ name: z.string().max(120), base64: z.string().max(2_001_000).regex(/^[\w+/]+=*$/) });
-async function extractPdf(base64: string) {
-  const file = Buffer.from(base64, 'base64');
-  if (!file.subarray(0, 5).equals(Buffer.from('%PDF-')) || file.length > 1_500_000) throw new HttpError(400, 'Choose a valid PDF under 1.5 MB.');
-  const child = spawn('pdftotext', ['-f', '1', '-l', '20', '-enc', 'UTF-8', '-', '-'], {
-    shell: false, stdio: 'pipe', env: { PATH: process.env.PATH, LANG: 'C.UTF-8' },
-  });
-  const text = await new Promise<string>((accept, reject) => {
-    const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new HttpError(422, 'PDF extraction took too long.')); }, 4000);
-    let data = '';
-    let clipped = false;
-    child.stdout.setEncoding('utf8').on('data', part => {
-      data += part;
-      if (data.length > 16000) { data = data.slice(0, 16000); clipped = true; child.kill('SIGKILL'); }
-    });
-    child.stderr.resume();
-    child.stdin.on('error', () => {});
-    child.once('error', () => { clearTimeout(timer); reject(new HttpError(422, 'Install Poppler (pdftotext) to extract PDFs.')); });
-    child.once('close', code => {
-      clearTimeout(timer);
-      if ((code === 0 || clipped) && data.trim()) accept(data.trim());
-      else reject(new HttpError(422, 'No selectable text was found in the first 20 pages.'));
-    });
-    child.stdin.end(file);
-  });
-  return { size: file.length, text, partial: true };
+function uploadName(req: Request) {
+  try { return decodeURIComponent(req.get('X-Agora-Filename') ?? ''); }
+  catch { throw new HttpError(400, 'Invalid attachment name.'); }
 }
+const isUploadPath = (path: string) => /^\/rooms\/[^/]+\/attachments\/?$/i.test(path);
+const isImportPath = (path: string) => /^\/import\/?$/i.test(path);
 function compareSecret(provided: string, secret: string) {
   const a = Buffer.from(provided);
   const b = Buffer.from(secret);
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-export async function createApp(options: { dbFile?: string; seed?: boolean; dev?: boolean; access?: string } = {}) {
-  const db = new Store(options.dbFile ?? process.env.AGORA_DB ?? '.agora/agora.sqlite', options.seed ?? process.env.AGORA_NO_DEMO !== '1');
+export async function createApp(options: { dbFile?: string; seed?: boolean; dev?: boolean; access?: string; javascriptPdf?: boolean } = {}) {
+  const dbFile = options.dbFile ?? process.env.AGORA_DB ?? '.agora/agora.sqlite';
+  const db = new Store(dbFile, options.seed ?? process.env.AGORA_NO_DEMO !== '1');
+  const attachments = new Attachments(db, dbFile, options.javascriptPdf ?? process.env.AGORA_PDF_PARSER === 'javascript');
   const providers = new Providers(db);
   const clients = new Set<Response>();
   const engine = new Engine(db, providers, (type, payload) => {
@@ -58,7 +43,7 @@ export async function createApp(options: { dbFile?: string; seed?: boolean; dev?
       if (client.writableLength > 4_000_000) client.end();
       else client.write(chunk);
     }
-  });
+  }, attachments);
   const app = express();
   app.disable('x-powered-by');
   const access = options.access ?? process.env.AGORA_ACCESS_TOKEN;
@@ -75,7 +60,8 @@ export async function createApp(options: { dbFile?: string; seed?: boolean; dev?
     res.set({ 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'X-Frame-Options': 'DENY' });
     if (!options.dev) res.set('Content-Security-Policy',
       "default-src 'self'; img-src 'self' data: https:; style-src 'self' 'unsafe-inline'; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
-    if (req.path.startsWith('/api')) res.set('Cache-Control', 'no-store');
+    const apiPath = /^\/api(?:\/|$)/i.test(req.path);
+    if (apiPath) res.set('Cache-Control', 'no-store');
     if (access) {
       const auth = req.get('authorization') ?? '';
       const creds = auth.startsWith('Basic ') ? Buffer.from(auth.slice(6), 'base64').toString() : '';
@@ -84,7 +70,7 @@ export async function createApp(options: { dbFile?: string; seed?: boolean; dev?
         return res.status(401).send('Sign in to Agora.');
       }
     }
-    if (req.path.startsWith('/api') && !['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
+    if (apiPath && !['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
       const origin = req.get('origin');
       const sameSite = req.get('sec-fetch-site');
       const localHost = ['localhost', '127.0.0.1', '[::1]'].includes(host);
@@ -92,11 +78,29 @@ export async function createApp(options: { dbFile?: string; seed?: boolean; dev?
         origin && ![codespaceOrigin, ...extraOrigins, (localHost ? 'http://' : 'https://') + req.get('host')].includes(origin)) {
         return res.status(403).json({ error: 'Cross-origin changes are not allowed.' });
       }
-      if (!req.is('application/json')) return res.status(415).json({ error: 'Use an application/json request.' });
+      const path = req.path.slice('/api'.length);
+      const upload = req.method === 'POST' && isUploadPath(path);
+      const archive = req.method === 'POST' && isImportPath(path) && req.is('application/x-tar');
+      if (upload || archive) {
+        const encoding = req.get('Content-Encoding');
+        if ((upload && !req.is('application/octet-stream')) || encoding && encoding.toLowerCase() !== 'identity') {
+          return res.status(415).json({ error: 'Use the original file bytes without encoding or compression.' });
+        }
+      } else if (!req.is('application/json')) {
+        return res.status(415).json({ error: 'Use an application/json request.' });
+      }
     }
     next();
   });
-  app.use('/api', express.json({ limit: '24mb' }));
+  const parseJson = express.json({ limit: '4mb' });
+  const parseLegacyMessage = express.json({ limit: '8mb' });
+  const parseJsonBackup = express.json({ limit: MAX_BACKUP_JSON_BYTES });
+  app.use('/api', (req, res, next) => {
+    if (!req.is('application/json')) return next();
+    if (isImportPath(req.path)) return parseJsonBackup(req, res, next);
+    if (/^\/rooms\/[^/]+\/messages\/?$/i.test(req.path)) return parseLegacyMessage(req, res, next);
+    return parseJson(req, res, next);
+  });
   const roomFrom = (req: Request) => {
     const room = db.room(String(req.params.room));
     if (!room) throw new HttpError(404, 'Room not found.');
@@ -108,6 +112,19 @@ export async function createApp(options: { dbFile?: string; seed?: boolean; dev?
     return message;
   };
   const providerFrom = (req: Request) => z.enum(PROVIDERS).parse(req.params.provider);
+  function sendInput(room: Room, raw: unknown): SendInput {
+    const { attachments: requested, ...input } = SendSchema.parse(raw);
+    const ids = new Set<string>();
+    const files = requested.map(file => {
+      if (!('id' in file)) return file;
+      if (ids.has(file.id)) throw new HttpError(400, 'Each attachment can only appear once per message.');
+      ids.add(file.id);
+      const draft = db.attachment(file.id, room.id);
+      if (!draft) throw new HttpError(409, 'An upload is unavailable. Remove it and attach the file again.');
+      return draft;
+    });
+    return { ...input, attachments: files };
+  }
   function record(room: Room, input: SendInput) {
     if (input.replyTo && !db.message(room.id, input.replyTo)) throw new HttpError(400, 'The reply target is no longer available.');
     if (input.targets?.some(id => !room.participants.some(person => person.id === id))) {
@@ -116,6 +133,9 @@ export async function createApp(options: { dbFile?: string; seed?: boolean; dev?
     const message: Message = { id: uuid(), roomId: room.id, authorId: 'you', name: 'You', tone: 'sand', text: input.text,
       createdAt: now(), replyTo: input.replyTo, attachments: input.attachments, status: 'complete' };
     db.transaction(() => {
+      for (const file of message.attachments) {
+        if (file.id && !db.claimAttachment(file.id, room.id)) throw new HttpError(409, 'An upload is unavailable. Attach the file again.');
+      }
       db.saveRoom({ ...room, updatedAt: message.createdAt });
       db.saveMessage(message);
       db.set('activeRoom', room.id);
@@ -171,6 +191,7 @@ export async function createApp(options: { dbFile?: string; seed?: boolean; dev?
     const room = roomFrom(req);
     engine.stop(room.id);
     db.deleteRoom(room.id);
+    void attachments.collect().catch(() => {});
     res.json({ ok: true });
   });
   app.post('/api/rooms/:room/duplicate', (req, res) => {
@@ -181,12 +202,12 @@ export async function createApp(options: { dbFile?: string; seed?: boolean; dev?
   });
   app.post('/api/rooms/:room/estimate', (req, res) => {
     const room = roomFrom(req);
-    const input = SendSchema.parse(req.body);
+    const input = sendInput(room, req.body);
     res.json(engine.estimate(room, input));
   });
   app.post('/api/rooms/:room/messages', (req, res) => {
     const room = roomFrom(req);
-    const input = SendSchema.parse(req.body);
+    const input = sendInput(room, req.body);
     const user = record(room, input);
     res.status(202).json(user);
     engine.send(room, input, user);
@@ -206,6 +227,7 @@ export async function createApp(options: { dbFile?: string; seed?: boolean; dev?
     if (item.status === 'streaming') throw new HttpError(409, 'Stop this answer before deleting it.');
     if (item.authorId === 'you') engine.stop(room.id);
     db.deleteMessage(room.id, item.id);
+    if (item.attachments.some(file => file.id)) void attachments.collect().catch(() => {});
     res.json({ ok: true });
   });
   app.post('/api/rooms/:room/messages/:message/regenerate', (req, res) => {
@@ -245,13 +267,42 @@ export async function createApp(options: { dbFile?: string; seed?: boolean; dev?
     res.json(db.set('presets', [...presets, { ...participant, id: uuid() } satisfies Participant]));
   });
   app.delete('/api/presets/:preset', (req, res) => res.json(db.set('presets', db.presets().filter(person => person.id !== req.params.preset))));
-  app.post('/api/attachments/pdf', async (req, res) => {
-    const { name, base64 } = pdfSchema.parse(req.body);
-    res.json(AttachmentSchema.parse({ name, mime: 'application/pdf', ...await extractPdf(base64) }));
-  });
-  app.get('/api/backup', (_req, res) => res.json(db.export()));
-  app.get('/api/rooms/:room/export', (req, res) => {
+  app.post('/api/rooms/:room/attachments', async (req, res) => {
     const room = roomFrom(req);
+    const name = uploadName(req);
+    const length = req.get('Content-Length');
+    const size = length === undefined ? undefined : Number(length);
+    await attachments.collect();
+    const file = await attachments.upload(room.id, req, name, size, disconnectSignal(res));
+    res.status(201).json(file);
+  });
+  app.delete('/api/rooms/:room/attachments/:file', async (req, res) => {
+    const room = roomFrom(req);
+    const { id } = AttachmentRefSchema.parse({ id: req.params.file });
+    await attachments.removeDraft(room.id, id);
+    res.json({ ok: true });
+  });
+  app.get('/api/rooms/:room/attachments/:file', (req, res, next) => {
+    const room = roomFrom(req);
+    const { id } = AttachmentRefSchema.parse({ id: req.params.file });
+    const file = db.attachedFile(room.id, id);
+    if (!file) throw new HttpError(404, 'Attachment not found.');
+    const path = attachments.path(file.id);
+    const inline = req.query.inline === 'true' && file.mime.startsWith('image/') && file.size <= MAX_INLINE_IMAGE_BYTES;
+    const release = attachments.holdFiles();
+    res.once('close', release);
+    const done = (error?: Error) => { if (error) next(error); };
+    if (inline) res.type(file.mime).sendFile(path, done);
+    else res.download(path, file.name, done);
+  });
+  app.get('/api/backup', async (req, res) => {
+    const backup = db.export();
+    if (req.query.format === 'tar') await writeArchive(res, backup, attachments);
+    else res.json(backup);
+  });
+  app.get('/api/rooms/:room/export', async (req, res) => {
+    const room = roomFrom(req);
+    if (req.query.format === 'tar') { await writeArchive(res, db.export(room.id), attachments); return; }
     if (req.query.format !== 'md') return res.json(db.export(room.id));
     const messages = db.messages(room.id).map(item =>
       '### ' + item.name + (item.provider === 'mock' ? ' · demo' : '') + '\n\n' + item.text +
@@ -260,10 +311,16 @@ export async function createApp(options: { dbFile?: string; seed?: boolean; dev?
   });
   app.post('/api/import', async (req, res) => {
     const replace = req.query.replace === 'true';
-    const backup = BackupSchema.parse(req.body);
-    if (replace) { engine.stop(); await engine.settle(); providers.invalidate(); }
-    try { res.status(201).json(db.import(backup, replace)); }
-    catch (error) { throw new HttpError(400, (error as Error).message); }
+    const apply = async (backup: ReturnType<typeof db.export>) => {
+      if (replace) { engine.stop(); await engine.settle(); providers.invalidate(); }
+      try { return db.import(backup, replace); }
+      catch (error) { throw new HttpError(400, (error as Error).message); }
+    };
+    const imported = req.is('application/x-tar')
+      ? await attachments.transfer(signal => restoreArchive(req, attachments, signal, apply), disconnectSignal(res))
+      : await apply(BackupSchema.parse(req.body));
+    void attachments.collect().catch(() => {});
+    res.status(201).json(imported);
   });
   app.use('/api', (_req, res) => res.status(404).json({ error: 'API route not found.' }));
 
@@ -279,8 +336,13 @@ export async function createApp(options: { dbFile?: string; seed?: boolean; dev?
     app.get('/{*path}', (_req, res) => res.sendFile(resolve(assets, 'index.html')));
   }
   app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    if (res.destroyed) return;
+    if (res.headersSent) return _next(error);
     if (error instanceof z.ZodError) return res.status(400).json({ error: error.issues[0]?.message ?? 'Invalid input.' });
-    if (error instanceof HttpError) return res.status(error.status).json({ error: error.message });
+    if (error instanceof HttpError) {
+      if (!res.req.complete) res.set('Connection', 'close');
+      return res.status(error.status).json({ error: error.message });
+    }
     if ((error as { type?: string })?.type === 'entity.too.large') return res.status(413).json({ error: 'This request is too large.' });
     if (error instanceof SyntaxError) return res.status(400).json({ error: 'Invalid JSON.' });
     console.error('Agora request failed:', error instanceof Error ? error.name : 'unknown error');
@@ -290,6 +352,7 @@ export async function createApp(options: { dbFile?: string; seed?: boolean; dev?
     engine.stop();
     for (const client of clients) client.end();
     await engine.settle();
+    await attachments.close();
     await devClose?.();
     db.close();
   } };

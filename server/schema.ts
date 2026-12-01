@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { ATTACHMENT_ID, ATTACHMENT_MIMES, MAX_ATTACHMENTS, MAX_ATTACHMENT_BYTES, MAX_PDF_PAGES, validAttachmentName } from '../src/attachments.ts';
 import { FAILURES, MODES, PROVIDERS, TONES } from '../src/domain.ts';
 
 const id = z.string().regex(/^[\w-]{1,80}$/);
@@ -8,7 +9,7 @@ const hexImage = z.string().max(180000).refine(value => !value || /^data:image\/
 const modelId = z.string().max(140).regex(/^[\w./:+@-]*$/);
 const level = z.string().max(35).regex(/^[\w-]*$/);
 const count = (min: number, max: number) => z.number().int().min(min).max(max);
-export const ModelSchema = z.object({ id: modelId.min(1), tier: z.enum(['light', 'standard', 'advanced']), reasoning: z.array(level.min(1)).max(10) });
+export const ModelSchema = z.object({ id: modelId.min(1), tier: z.enum(['light', 'standard', 'advanced']), reasoning: z.array(level.min(1)).max(10), contextTokens: count(512, 10_000_000).optional() });
 export const ProviderSchema = z.object({
   enabled: z.boolean(), consent: z.boolean(), endpoint: z.string().trim().max(300),
   models: z.array(ModelSchema).max(150), scenario: z.enum(FAILURES),
@@ -29,7 +30,7 @@ export const RoomFields = z.object({
     retries: count(0, 1), context: count(2000, 64000), continuous: z.boolean() }),
 });
 export const RoomSchema = RoomFields.extend({ id, createdAt: time, updatedAt: time, branchedFrom: id.optional() });
-export const AttachmentSchema = z.object({
+const LegacyAttachmentSchema = z.object({
   name: z.string().min(1).max(120).regex(/^[^/\\\u0000-\u001f]+$/), size: count(1, 1_500_000), mime: z.string().max(80),
   text: z.string().max(16000).optional(),
   image: z.string().max(2_001_000).regex(/^data:image\/(png|jpeg);base64,[\w+/]+=*$/).optional(),
@@ -45,16 +46,23 @@ export const AttachmentSchema = z.object({
   }
   return a.text !== undefined && /^(text\/plain|application\/pdf)$/.test(a.mime);
 }, 'Unsupported or invalid attachment');
+export const AttachmentRefSchema = z.object({ id: z.string().regex(ATTACHMENT_ID) }).strict();
+export const StoredAttachmentSchema = z.object({
+  id: z.string().regex(ATTACHMENT_ID), name: z.string().refine(validAttachmentName, 'Invalid attachment name.'),
+  mime: z.enum(ATTACHMENT_MIMES), size: count(1, MAX_ATTACHMENT_BYTES), chunks: count(0, Number.MAX_SAFE_INTEGER),
+  pages: count(0, MAX_PDF_PAGES).optional(), partial: z.boolean().optional(),
+});
+const AttachmentSchema = z.union([StoredAttachmentSchema, LegacyAttachmentSchema]);
 export const MessageSchema = z.object({
   id, roomId: id, authorId: id, name, tone: z.enum(TONES), avatar: hexImage.optional(), text: z.string().max(24000),
   createdAt: time, replyTo: id.optional(), sourceId: id.optional(), status: z.enum(['complete', 'streaming', 'stopped', 'failed']),
   provider: z.enum(PROVIDERS).optional(), model: modelId.optional(), reasoning: level.optional(), route: z.string().max(1000).optional(),
-  attachments: z.array(AttachmentSchema).max(3), error: z.string().max(1000).optional(), edited: z.boolean().optional(),
+  attachments: z.array(AttachmentSchema).max(MAX_ATTACHMENTS), error: z.string().max(1000).optional(), edited: z.boolean().optional(),
   phase: z.string().max(160).optional(), runId: id.optional(),
 });
 export const SendSchema = z.object({
   text: z.string().trim().max(16000), replyTo: id.optional(), targets: z.array(id).max(16).optional(),
-  attachments: z.array(AttachmentSchema).max(3),
+  attachments: z.array(z.union([AttachmentRefSchema, LegacyAttachmentSchema])).max(MAX_ATTACHMENTS),
 }).refine(data => data.text || data.attachments.length, 'Write a message or attach a file');
 export const PrefsSchema = z.object({
   theme: z.enum(['light', 'dark', 'system']), router: z.enum(['rules', 'model']), routerModel: modelId, routerProvider: z.enum(PROVIDERS),

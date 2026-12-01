@@ -1,56 +1,96 @@
 import { useEffect, useRef, useState } from 'react';
 import { AtSign, ArrowUp, ChevronDown, CircleStop, FileText, Paperclip, Plus, X, Zap } from 'lucide-react';
-import type { Attachment, Message, Room, SendInput } from './domain.ts';
+import { ATTACHMENT_ACCEPT, MAX_ATTACHMENTS, MAX_ATTACHMENT_BYTES, attachmentMime, attachmentSizeError, validAttachmentName } from './attachments.ts';
+import type { Message, Room, SendRequest, StoredAttachment } from './domain.ts';
 import { api, IconButton, ParticipantAvatar } from './ui.tsx';
+import { attachmentRoute, uploadAttachment } from './uploads.ts';
 
-function readData(file: File) {
-  return new Promise<string>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result));
-    reader.onerror = () => reject(new Error('Could not read ' + file.name));
-    reader.readAsDataURL(file);
-  });
-}
-async function attachment(file: File): Promise<Attachment> {
-  if (!file.size || file.size > 1_500_000) throw new Error('Each attachment must be between 1 byte and 1.5 MB.');
-  if (/[/\\\u0000-\u001f]/.test(file.name) || file.name.length > 120) throw new Error('Choose a file with a shorter name and no slashes.');
-  if (/\.(png|jpe?g)$/i.test(file.name)) {
-    const mime = /\.png$/i.test(file.name) ? 'image/png' : 'image/jpeg';
-    const data = await readData(file);
-    return { name: file.name, size: file.size, mime, image: 'data:' + mime + ';base64,' + data.split(',')[1] };
-  }
-  if (/\.pdf$/i.test(file.name)) {
-    const data = await readData(file);
-    return api('/attachments/pdf', 'POST', { name: file.name, base64: data.split(',')[1] });
-  }
-  if (!/\.(txt|md|markdown|json|csv|ts|tsx|js|jsx|html|css|py|rs|go|java|kt|c|cpp|h|sql|yaml|yml|xml|rb|sh|toml|log|swift)$/i.test(file.name)) {
-    throw new Error('Choose a text, source code, PDF, PNG, or JPEG file.');
-  }
-  const text = await file.text();
-  if (text.includes('\0')) throw new Error('This attachment does not contain readable text.');
-  return { name: file.name, mime: 'text/plain', size: file.size, text: text.slice(0, 16000), partial: text.length > 16000 };
-}
+interface DraftFile { key: string; name: string; percent?: number; attachment?: StoredAttachment }
 
 export function Composer({ room, reply, clearReply, active, onSend, onStop, onError, onAdd, inputRef }: {
-  room: Room; reply?: Message; clearReply: () => void; active: boolean; onSend: (input: SendInput) => Promise<void>;
+  room: Room; reply?: Message; clearReply: () => void; active: boolean; onSend: (input: SendRequest) => Promise<void>;
   onStop: () => void; onError: (error: unknown) => void; onAdd: () => void; inputRef: React.RefObject<HTMLTextAreaElement | null>;
 }) {
   const [text, setText] = useState('');
-  const [files, setFiles] = useState<Attachment[]>([]);
+  const [files, setFiles] = useState<DraftFile[]>([]);
+  const draft = useRef<DraftFile[]>([]);
+  const transfers = useRef(new Map<string, AbortController>());
+  const sending = useRef(false);
   const [targets, setTargets] = useState<string[]>([]);
   const [targetMenu, setTargetMenu] = useState(false);
   const [mention, setMention] = useState<{ at: number; query: string }>();
   const [choice, setChoice] = useState(0);
   const [calls, setCalls] = useState<number>();
   const [busy, setBusy] = useState(false);
-  const [reading, setReading] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
   const options = mention ? room.participants.filter(person => person.name.toLowerCase().startsWith(mention.query.toLowerCase())) : [];
   const liveTargets = targets.filter(id => room.participants.some(person => person.id === id));
-  const current: SendInput = { text, attachments: files, replyTo: reply?.id, targets: liveTargets };
-  const enabled = (!!text.trim() || files.length > 0) && !busy && !reading;
+  const uploading = files.some(file => !file.attachment);
+  const current: SendRequest = { text, attachments: files.flatMap(file => file.attachment ? [{ id: file.attachment.id }] : []),
+    replyTo: reply?.id, targets: liveTargets };
+  const enabled = (!!text.trim() || current.attachments.length > 0) && !busy && !uploading;
+
+  function updateFiles(update: (previous: DraftFile[]) => DraftFile[]) {
+    draft.current = update(draft.current);
+    setFiles(draft.current);
+  }
+  const discard = (file: StoredAttachment) => api(attachmentRoute(room.id, file.id), 'DELETE');
+  useEffect(() => () => {
+    for (const controller of transfers.current.values()) controller.abort();
+    transfers.current.clear();
+    if (!sending.current) {
+      for (const file of draft.current) if (file.attachment) void discard(file.attachment).catch(() => {});
+    }
+    draft.current = [];
+  }, [room.id]);
+
+  async function queueFiles(selected: File[]) {
+    if (!selected.length || transfers.current.size || sending.current) return;
+    if (selected.length + draft.current.length > MAX_ATTACHMENTS) {
+      onError(new Error('You can attach up to ' + MAX_ATTACHMENTS + ' files.'));
+      return;
+    }
+    for (const file of selected) {
+      const error = attachmentSizeError(file.size) ??
+        (!validAttachmentName(file.name) ? 'Choose a file with a shorter name and no slashes.'
+          : !attachmentMime(file.name) ? 'Choose a text, source code, PDF, PNG, or JPEG file.' : undefined);
+      if (error) { onError(new Error(file.name + ' · ' + error)); return; }
+    }
+    const jobs = selected.map(file => {
+      const key = crypto.randomUUID();
+      const controller = new AbortController();
+      transfers.current.set(key, controller);
+      return { key, file, controller };
+    });
+    updateFiles(previous => [...previous, ...jobs.map(job => ({ key: job.key, name: job.file.name }))]);
+    for (const { key, file, controller } of jobs) {
+      if (controller.signal.aborted) continue;
+      updateFiles(previous => previous.map(item => item.key === key ? { ...item, percent: 0 } : item));
+      try {
+        const attachment = await uploadAttachment(room.id, file, controller.signal, percent => {
+          updateFiles(previous => previous.map(item => item.key === key && item.percent !== percent ? { ...item, percent } : item));
+        });
+        if (controller.signal.aborted) void discard(attachment).catch(() => {});
+        else updateFiles(previous => previous.map(item => item.key === key ? { ...item, attachment } : item));
+      } catch (error) {
+        if (!controller.signal.aborted) {
+          updateFiles(previous => previous.filter(item => item.key !== key));
+          onError(error);
+        }
+      } finally { transfers.current.delete(key); }
+    }
+  }
+  function removeFile(file: DraftFile) {
+    if (file.attachment) {
+      void discard(file.attachment).catch(onError);
+    } else {
+      transfers.current.get(file.key)?.abort();
+      transfers.current.delete(file.key);
+    }
+    updateFiles(previous => previous.filter(item => item.key !== file.key));
+  }
   useEffect(() => {
-    if (!text.trim() && !files.length) { setCalls(undefined); return; }
+    if (uploading || !text.trim() && !files.length) { setCalls(undefined); return; }
     let alive = true;
     const timer = setTimeout(() => void api<{ calls: number }>('/rooms/' + room.id + '/estimate', 'POST', current).then(
       result => { if (alive) setCalls(result.calls); }, () => {},
@@ -74,21 +114,38 @@ export function Composer({ room, reply, clearReply, active, onSend, onStop, onEr
     });
   }
   async function submit() {
-    if (!enabled) return;
+    if (!enabled || sending.current || transfers.current.size) return;
+    sending.current = true;
     setBusy(true);
-    try { await onSend(current); setText(''); setFiles([]); setMention(undefined); clearReply(); }
+    try { await onSend(current); setText(''); updateFiles(() => []); setMention(undefined); clearReply(); }
     catch (error) { onError(error); }
-    finally { setBusy(false); inputRef.current?.focus(); }
+    finally { sending.current = false; setBusy(false); inputRef.current?.focus(); }
   }
   return <div className="composer-shell">
     <form className="composer" onSubmit={event => { event.preventDefault(); void submit(); }}>
       {!room.participants.length && <div className="composer-context">This room has no AI participants. <button className="link-button" type="button" onClick={onAdd}>Add a participant</button></div>}
       {room.paused && <div className="composer-context">AI replies are paused. Your messages will still be saved.</div>}
       {reply && <div className="composer-context"><div><strong>Replying to {reply.name}</strong> <span>{reply.text}</span></div><IconButton label="Cancel reply" onClick={clearReply}><X size={15}/></IconButton></div>}
-      {files.length > 0 && <div className="draft-attachments">{files.map((file, index) => <span className="file-chip" key={index}>
-        <FileText size={14}/>{file.name}{file.partial && ' · extract'}
-        <IconButton label={'Remove ' + file.name} onClick={() => setFiles(files.filter((_, pos) => index !== pos))}><X size={13}/></IconButton>
-      </span>)}</div>}
+      {files.length > 0 && <div className="attachment-tray">
+        {files.length > 4 && <p className="attachment-count">{files.length} of {MAX_ATTACHMENTS} files</p>}
+        <div className="draft-attachments" role="group" aria-label="Draft attachments">
+          {files.map(file => <div className="file-chip" key={file.key}>
+            <FileText size={14} aria-hidden="true"/>
+            <div className="file-chip-content">
+              <span className="file-chip-name" title={file.name}>{file.name}</span>
+              {!file.attachment && <div className="file-chip-progress">
+                {file.percent === undefined ? <span>Queued</span> : <>
+                  <progress aria-label={'Upload ' + file.name} max={100} value={file.percent < 100 ? file.percent : undefined}/>
+                  <span>{file.percent < 100 ? file.percent + '%' : 'Processing…'}</span>
+                </>}
+              </div>}
+              {file.attachment?.mime === 'application/pdf' && file.attachment.chunks === 0 &&
+                <span className="file-chip-progress">No selectable text</span>}
+            </div>
+            <IconButton label={(file.attachment ? 'Remove ' : 'Cancel upload of ') + file.name} disabled={busy} onClick={() => removeFile(file)}><X size={13}/></IconButton>
+          </div>)}
+        </div>
+      </div>}
       <div className="input-wrap">
         {mention && options.length > 0 && <div className="popover mention-popover" role="listbox" aria-label="Mention suggestions">
           {options.map((person, i) => <button type="button" key={person.id} role="option" aria-selected={choice === i} className={choice === i ? 'picked' : ''}
@@ -114,18 +171,14 @@ export function Composer({ room, reply, clearReply, active, onSend, onStop, onEr
       </div>
       <div className="composer-tools">
         <div className="composer-tools-left">
-          <input type="file" ref={fileRef} multiple hidden aria-label="Upload attachments"
-            accept=".txt,.md,.json,.csv,.pdf,.png,.jpg,.jpeg,.ts,.tsx,.js,.jsx,.html,.css,.py,.rs,.go,.java,.c,.cpp,.sql,.yaml,.rb,.sh,.toml"
-            onChange={async event => {
+          <input type="file" ref={fileRef} multiple hidden aria-label="Upload attachments" accept={ATTACHMENT_ACCEPT}
+            onChange={event => {
               const selected = Array.from(event.currentTarget.files ?? []);
               event.currentTarget.value = '';
-              if (!selected.length) return;
-              if (selected.length + files.length > 3) { onError(new Error('You can attach up to three files.')); return; }
-              setReading(true);
-              try { setFiles([...files, ...await Promise.all(selected.map(attachment))]); } catch (error) { onError(error); }
-              finally { setReading(false); }
+              void queueFiles(selected);
             }}/>
-          <IconButton label="Attach files" disabled={reading} onClick={() => fileRef.current?.click()}><Paperclip size={17}/></IconButton>
+          <IconButton label="Attach files" title={`Attach up to ${MAX_ATTACHMENTS} files, ${MAX_ATTACHMENT_BYTES / 1_000_000} MB each`} disabled={busy || uploading || files.length >= MAX_ATTACHMENTS}
+            onClick={() => fileRef.current?.click()}><Paperclip size={17}/></IconButton>
           <IconButton label="Mention a participant" disabled={!room.participants.length} onClick={() => {
             const start = inputRef.current?.selectionStart ?? text.length;
             const prefix = start && !/\s/.test(text[start - 1]) ? ' ' : '';
@@ -153,8 +206,8 @@ export function Composer({ room, reply, clearReply, active, onSend, onStop, onEr
           </div>
         </div>
         <div className="composer-tools-right">
-          {reading && <span className="call-estimate">Reading…</span>}
-          {calls !== undefined && !reading && <span className="call-estimate"><Zap size={13}/> {calls} {calls === 1 ? 'call' : 'calls'}</span>}
+          {uploading && <span className="call-estimate" role="status">Uploading…</span>}
+          {calls !== undefined && !uploading && <span className="call-estimate"><Zap size={13}/> {calls} {calls === 1 ? 'call' : 'calls'}</span>}
           {active && <IconButton className="stop-button" label="Stop generation" onClick={onStop}><CircleStop size={18}/></IconButton>}
           <button className="send-button" type="submit" aria-label="Send message" title="Send message" disabled={!enabled}><ArrowUp size={19}/></button>
         </div>

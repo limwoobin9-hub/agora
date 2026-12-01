@@ -253,9 +253,16 @@ kbd { font-size: 11px; }
 .call-estimate { display: inline-flex; align-items: center; gap: 3px; color: var(--quiet); white-space: nowrap; font-size: 11px; margin-right: 5px; }
 .composer-caption { display: flex; justify-content: space-between; gap: 8px; padding: 9px 0 0; font-size: 11px; color: var(--quiet); }
 .composer-caption kbd { font-weight: 650; font-family: inherit; font-size: inherit; }
-.draft-attachments { display: flex; flex-wrap: wrap; padding: 8px 8px 0; gap: 5px; }
-.file-chip { display: inline-flex; align-items: center; gap: 5px; padding: 1px 3px 1px 7px; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; font-size: 12px; }
-.file-chip .icon-button { width: 25px; height: 25px; }
+.attachment-count { margin: 8px 8px 0; color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.draft-attachments { display: flex; flex-wrap: wrap; max-height: min(130px, 24dvh); overflow-y: auto; padding: 8px 8px 3px; gap: 5px; }
+.file-chip { display: inline-flex; align-items: center; gap: 5px; padding: 1px 3px 1px 7px; min-width: 0; max-width: 100%; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; font-size: 12px; }
+.file-chip .icon-button { width: 26px; height: 26px; }
+.file-chip-content { min-width: 0; }
+.file-chip-name { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-chip-progress { display: flex; align-items: center; gap: 5px; margin-bottom: 3px; color: var(--muted); font-size: 11px; }
+.file-chip-progress progress { width: 64px; height: 7px; accent-color: var(--accent); }
+.attachment-download { max-width: 100%; color: var(--ink); text-decoration: none; overflow-wrap: anywhere; }
+
 
 .right-top { display: flex; align-items: center; justify-content: center; gap: 5px; min-height: var(--top); flex: none; padding: 0 14px; border-bottom: 1px solid var(--line); }
 .right-tabs { display: flex; flex: 1; padding: 3px; border: 1px solid var(--soft-line); border-radius: 8px; background: var(--sidebar); min-width: 0; }
